@@ -32,6 +32,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import bus
+from .poll_advice import PollAdvice
 from . import child_processes
 from .claude_model_receipt import parse_claude_model_receipt
 from . import room_workspace
@@ -3623,6 +3624,9 @@ def _pending_requests(
     return pending
 
 
+_ROOM_POLL_ADVICE = PollAdvice()
+
+
 @mcp.tool()
 def room_status(room_id: str) -> dict:
     """Return an actionable lifecycle snapshot for orchestrators.
@@ -3711,7 +3715,7 @@ def room_status(room_id: str) -> dict:
         and child.get("relay_status") in ("failed", "gave_up", "parent_gone")
     ]
     waiting = bool(pending) or active or bool(pending_child_rooms)
-    return {
+    snapshot = {
         "room_id": room_id,
         "room_status": meta.get("status", "unknown"),
         "participants": participants,
@@ -3722,6 +3726,14 @@ def room_status(room_id: str) -> dict:
         "wait_recommended": waiting,
         "all_terminal": not waiting,
     }
+
+    # Include all message kinds: a human correction or blocker must reset the
+    # advisory even when the lifecycle fields themselves have not changed.
+    snapshot["latest_message_id"] = bus.read_message_page(room_id, limit=1)["latest_id"]
+    advice = _ROOM_POLL_ADVICE.observe(room_id, snapshot)
+    if advice is not None:
+        snapshot["poll_advice"] = advice
+    return snapshot
 
 
 def _post_message_checked(
