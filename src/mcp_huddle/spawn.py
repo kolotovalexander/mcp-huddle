@@ -127,6 +127,25 @@ class _RetainedChild(NamedTuple):
     registered: bool
 
 
+_CLAUDE_API_OVERRIDE_ENV = frozenset({
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_API_KEY_HELPER",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+})
+_CLAUDE_ORGANIZER_DENY_TOOLS = (
+    "mcp__huddle__room_create,mcp__huddle__room_invite,"
+    "mcp__huddle__message_send,mcp__huddle__message_targets,"
+    "mcp__huddle__room_rename,mcp__huddle__room_reclaim,"
+    "mcp__huddle__room_round_advance,mcp__huddle__notify_register,"
+    "mcp__huddle__swarm_spawn_child,mcp__huddle__swarm_pilot_create,"
+    "mcp__huddle__swarm_pilot_open_round,mcp__huddle__swarm_pilot_pump,"
+    "mcp__huddle__swarm_pilot_recover_member"
+)
 _DIRECT_OPUS_REVIEW_PROFILE = "claude-opus-direct-review"
 _SUBSCRIPTION_OPUS_REVIEW_PROFILE = "claude-opus-subscription-review"
 _DIRECT_OPUS_REVIEW_CWD_PREFIX = "mcp-huddle-opus-review-"
@@ -1000,6 +1019,7 @@ def _resolve_spawn_args(
 
     template = _apply_model_effort_variant(spec, list(spec.get("cmd") or []))
     template = _apply_codex_mcp_route(spec, template, member_header)
+    template = _apply_claude_mcp_route(spec, template)
 
     argv = []
     for arg in template:
@@ -1054,10 +1074,14 @@ def member_identity_supported(spec: SpawnSpec) -> bool:
     return "mcp_url" in spec and _effective_binary(list(spec.get("cmd") or [])) == "codex"
 
 
-def _codex_huddle_server_config(url: str, member_header: bool) -> str:
+def _codex_huddle_server_config(
+    url: str, member_header: bool, *, bearer_token_env_var: str | None = None,
+) -> str:
     """One inline ``mcp_servers`` override for the pinned Huddle endpoint."""
     table = ("{huddle={url=" + json.dumps(url)
              + ',default_tools_approval_mode="approve"')
+    if bearer_token_env_var and _ENV_NAME_RE.fullmatch(bearer_token_env_var):
+        table += ",bearer_token_env_var=" + json.dumps(bearer_token_env_var)
     if member_header:
         table += (',env_http_headers={' + json.dumps(MEMBER_TOKEN_HEADER)
                   + "=" + json.dumps(MEMBER_TOKEN_ENV) + "}")
@@ -1081,12 +1105,56 @@ def _apply_codex_mcp_route(
     if "mcp_url" not in spec or _effective_binary(template) != "codex":
         return template
     url = _codex_loopback_mcp_url(spec.get("mcp_url"))
-    route = ["-c", _codex_huddle_server_config(url, member_header)]
+    bearer_var = (
+        "MCP_HUDDLE_TOKEN" if "MCP_HUDDLE_TOKEN" in (spec.get("pass_env") or []) else None
+    )
+    route = ["-c", _codex_huddle_server_config(
+        url, member_header, bearer_token_env_var=bearer_var,
+    )]
     # Keep the prompt positional last, like the read-only transform does.
     for index in range(len(template) - 1, -1, -1):
         if "{brief}" in template[index]:
             return [*template[:index], *route, *template[index:]]
     return [*template, *route]
+
+
+def _apply_claude_mcp_route(spec: SpawnSpec, template: list[str]) -> list[str]:
+    """Inject strict Huddle MCP config and organizer-only tool exclusions for Claude.
+
+    Runs at launch time (after ``_readonly_command_enforced`` and room write checks)
+    when ``mcp_url`` is configured and the template does not already carry ``--mcp-config``.
+    """
+    if "mcp_url" not in spec or _effective_binary(template) != "claude":
+        return template
+    if any(arg == "--mcp-config" or arg.startswith("--mcp-config=") for arg in template):
+        return template
+    bearer_env = (
+        "MCP_HUDDLE_TOKEN" if "MCP_HUDDLE_TOKEN" in (spec.get("pass_env") or []) else None
+    )
+    mcp_config = _direct_opus_review_endpoint_config(
+        spec.get("mcp_url"), bearer_env=bearer_env,
+    )
+    out = list(template)
+    extra_deny = [t for t in _CLAUDE_ORGANIZER_DENY_TOOLS.split(",") if t]
+    updated_deny = False
+    for i, arg in enumerate(out):
+        if arg in ("--disallowedTools", "--disallowed-tools") and i + 1 < len(out):
+            existing = [t for t in out[i + 1].split(",") if t]
+            for t in extra_deny:
+                if t not in existing:
+                    existing.append(t)
+            out[i + 1] = ",".join(existing)
+            updated_deny = True
+            break
+    inject_idx = len(out)
+    for idx, arg in enumerate(out):
+        if arg == "-p" or "{brief}" in arg:
+            inject_idx = idx
+            break
+    injects = ["--strict-mcp-config", "--mcp-config", mcp_config]
+    if not updated_deny:
+        injects.extend(["--disallowedTools", _CLAUDE_ORGANIZER_DENY_TOOLS])
+    return out[:inject_idx] + injects + out[inject_idx:]
 
 
 def _open_standalone_log(path: Path, *, create_parent: bool) -> BinaryIO:
@@ -1150,7 +1218,9 @@ def _close_parent_log_safely(log_file: BinaryIO) -> None:
         return
 
 
-def _direct_opus_review_endpoint_config(raw_url: str | None) -> str:
+def _direct_opus_review_endpoint_config(
+    raw_url: str | None, *, bearer_env: str | None = None,
+) -> str:
     """Return strict MCP JSON for a runtime-provided loopback Huddle endpoint.
 
     A room server chooses its own local port, so this profile must not embed a
@@ -1181,7 +1251,10 @@ def _direct_opus_review_endpoint_config(raw_url: str | None) -> str:
         raise AgentSpawnError(
             f"{_DIRECT_OPUS_ENDPOINT_ENV} must be a loopback http(s) URL ending in /mcp"
         )
-    return json.dumps({"mcpServers": {"huddle": {"type": "http", "url": raw_url}}})
+    server_cfg: dict[str, object] = {"type": "http", "url": raw_url}
+    if bearer_env and _ENV_NAME_RE.fullmatch(bearer_env):
+        server_cfg["headers"] = {"Authorization": f"Bearer ${{{bearer_env}}}"}
+    return json.dumps({"mcpServers": {"huddle": server_cfg}})
 
 
 def _direct_opus_review_read_root(cwd: str) -> str:
@@ -1247,11 +1320,13 @@ def _subscription_opus_review_argv(brief: str, read_root: str, mcp_config: str) 
     return argv
 
 
-def _verify_subscription_auth(env: dict[str, str], cwd: str) -> None:
+def _verify_subscription_auth(
+    env: dict[str, str], cwd: str, *, binary: str | None = None,
+) -> None:
     """Native CLI owns credentials. Inspect only non-secret status fields."""
     try:
         probe = subprocess.run(
-            [_CLAUDE_BIN or "claude", "--restricted", "--setting-sources", "",
+            [binary or _CLAUDE_BIN or "claude", "--restricted", "--setting-sources", "",
              "auth", "status", "--json"],
             cwd=cwd, env=env, capture_output=True, text=True, timeout=20,
         )
@@ -1963,7 +2038,7 @@ _CLAUDE_WRITE_FLAGS = [
     "--restricted", "--setting-sources", "", "--strict-mcp-config",
     "--tools", _CLAUDE_WRITE_TOOLS,
     "--allowedTools", "Read,Glob,Grep,ToolSearch,mcp__huddle__*",
-    "--disallowedTools", "Bash,WebFetch,WebSearch",
+    "--disallowedTools", f"Bash,WebFetch,WebSearch,{_CLAUDE_ORGANIZER_DENY_TOOLS}",
     "--permission-mode", "acceptEdits", "--permission-prompts", "none",
     "--disable-slash-commands", "--no-chrome",
 ]
@@ -2075,8 +2150,11 @@ def _claude_write_argv(spec: SpawnSpec, cmd: list[str], cli_index: int,
         raise WritePolicyUnsupported(
             "Claude write rooms need a loopback mcp_url in the registry profile"
         )
+    bearer_env = (
+        "MCP_HUDDLE_TOKEN" if "MCP_HUDDLE_TOKEN" in (spec.get("pass_env") or []) else None
+    )
     try:
-        mcp_config = _direct_opus_review_endpoint_config(mcp_url)
+        mcp_config = _direct_opus_review_endpoint_config(mcp_url, bearer_env=bearer_env)
     except AgentSpawnError:
         raise WritePolicyUnsupported("Claude mcp_url must be a loopback http(s) URL ending in /mcp") from None
     args = cmd[cli_index + 1:]
@@ -2323,6 +2401,25 @@ def spawn_agent(
         env.pop(MEMBER_TOKEN_ENV, None)  # never inherit a stale parent value
         if member_header:
             env[MEMBER_TOKEN_ENV] = member_token
+        if (
+            _effective_binary(argv) == "claude"
+            and os.environ.get("MCP_HUDDLE_CLAUDE_REQUIRE_SUBSCRIPTION", "0").lower()
+            in ("1", "true", "yes")
+        ):
+            cli_idx = _effective_binary_index(argv)
+            claude_bin = argv[cli_idx] if cli_idx is not None else (_CLAUDE_BIN or "claude")
+            probe_cwd = cwd if (cwd and Path(cwd).is_dir()) else str(Path.home())
+            cache_key = (
+                "claude_sub_auth",
+                claude_bin,
+                env.get("CLAUDE_CONFIG_DIR", ""),
+                env.get("HOME", ""),
+            )
+            _cached_probe(
+                cache_key,
+                60.0,
+                lambda: (_verify_subscription_auth(env, probe_cwd, binary=claude_bin) is None),
+            )
     # A batch stagger cannot cover separate rooms, separate Huddle processes,
     # or wake-path launches. Serialize the complete lifetime of every
     # OpenCode CLI child on the shared Huddle home instead.
@@ -2457,7 +2554,17 @@ def _spawn_environment(spec: SpawnSpec, argv: list[str] | None = None) -> dict[s
             )
         return build_sanitized_environment()
     if spec.get("profile") != _DIRECT_OPUS_REVIEW_PROFILE:
+        if argv and _effective_binary(argv) == "claude":
+            disallowed = sorted(name for name in explicit_names if name in _CLAUDE_API_OVERRIDE_ENV)
+            if disallowed:
+                raise AgentSpawnError(
+                    "Claude subscription mode refuses paid API env override: "
+                    + ", ".join(disallowed)
+                )
         env = build_sanitized_environment(explicit_names)
+        if argv and _effective_binary(argv) == "claude":
+            for key in _CLAUDE_API_OVERRIDE_ENV:
+                env.pop(key, None)
         if argv and _effective_binary(argv) == "opencode":
             endpoint = _opencode_parent_mcp_url()
             if endpoint:
@@ -2812,6 +2919,7 @@ def spawn_all(
     prepare_spawn=None,
     on_log_open_factory=None,
     on_log_open_identity_factory=None,
+    launch_transform=None,
 ) -> tuple[list[str], list[int], dict[str, dict[str, object]]]:
     """Spawn every enabled agent in the registry.
 
@@ -2871,17 +2979,20 @@ def spawn_all(
     delays = compute_stagger_delays(specs)
     for spec in specs:
         agent_brief = briefs.get(spec["name"], brief)
+        launch_spec, launch_cwd = (
+            launch_transform(spec, cwd) if launch_transform is not None else (spec, cwd)
+        )
         process_handle = (
             process_handle_factory(spec["name"])
             if process_handle_factory is not None
             else child_processes.new_handle()
         )
         delay = delays.get(spec["name"], 0.0)
-        placeholder = _placeholder_agent_meta(spec, agent_brief, log_dir)
+        placeholder = _placeholder_agent_meta(launch_spec, agent_brief, log_dir)
         if prepare_spawn is not None:
             try:
                 if prepare_spawn(
-                    spec, process_handle, dict(placeholder), delay,
+                    launch_spec, process_handle, dict(placeholder), delay,
                 ) is False:
                     continue
             except Exception as exc:
@@ -2894,7 +3005,7 @@ def spawn_all(
             if on_delayed_spawn is not None:
                 spawned_cb = (lambda name_: lambda pid: on_delayed_spawn(name_, pid))(spec["name"])
             _schedule_delayed_spawn(
-                delay, spec, agent_brief, cwd, log_dir,
+                delay, launch_spec, agent_brief, launch_cwd, log_dir,
                 on_exit=on_exit_factory(spec["name"]) if on_exit_factory else None,
                 on_spawn_fail=on_spawn_fail,
                 should_spawn=delayed_spawn_gate,
@@ -2909,7 +3020,7 @@ def spawn_all(
             continue
         try:
             pid, log_path, last_msg = spawn_agent(
-                spec, agent_brief, cwd, log_dir,
+                launch_spec, agent_brief, launch_cwd, log_dir,
                 verify_alive_sec=verify_alive_sec,
                 on_exit=on_exit_factory(spec["name"]) if on_exit_factory else None,
                 owner_room_id=owner_room_id,
@@ -3095,6 +3206,12 @@ def detect_rate_limit_text(text: str) -> str | None:
                 err = obj.get("error")
                 candidate = (err.get("message", "") if isinstance(err, dict)
                              else err or "")
+            elif etype == "rate_limit_event":
+                info = obj.get("rate_limit_info")
+                if isinstance(info, dict) and info.get("status") == "rejected":
+                    rl_type = info.get("rateLimitType") or "rate_limit"
+                    reason = f"rate_limit rejected ({rl_type})"
+                continue
             else:
                 continue
             if not isinstance(candidate, str):
@@ -3187,9 +3304,13 @@ def codex_resume(thread_id: str, prompt: str, cwd: str, log_path: str,
     argv.extend(sandbox_args)                            # resume has no -s flag; pin via -c
     # A member token needs the pinned HTTP route; without it the token is unused.
     member_header = bool(member_token) and mcp_url is not None
+    has_huddle_token = bool(os.environ.get("MCP_HUDDLE_TOKEN"))
     if mcp_url is not None:
         url = _codex_loopback_mcp_url(mcp_url)
-        argv.extend(["-c", _codex_huddle_server_config(url, member_header)])
+        argv.extend(["-c", _codex_huddle_server_config(
+            url, member_header,
+            bearer_token_env_var=("MCP_HUDDLE_TOKEN" if has_huddle_token else None),
+        )])
     if last_msg_path:
         argv += ["-o", last_msg_path]                    # short form of --output-last-message
     argv.append(prompt)
@@ -3218,7 +3339,8 @@ def codex_resume(thread_id: str, prompt: str, cwd: str, log_path: str,
         log_file = os.fdopen(log_fd, "ab", buffering=0)
     else:
         log_file = _open_standalone_log(Path(log_path), create_parent=False)
-    resume_env = build_sanitized_environment()
+    extra_env = ("MCP_HUDDLE_TOKEN",) if (mcp_url is not None and has_huddle_token) else ()
+    resume_env = build_sanitized_environment(extra_env)
     resume_env.pop(MEMBER_TOKEN_ENV, None)
     if member_header:
         resume_env[MEMBER_TOKEN_ENV] = member_token

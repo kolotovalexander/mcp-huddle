@@ -4689,3 +4689,137 @@ def test_stuck_sweep_stale_snapshot_cannot_mark_new_generation(
     assert status["task_id"] == second
     assert not [m for m in isolated_bus._load_messages(room_id)
                 if m.get("idempotency_key", "").startswith("stuck:")]
+
+
+def test_check_stuck_wakes_spares_active_log_and_agent_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wake past WAKE_STUCK_SECS but with fresh event-log output or a recent
+    agent status_set heartbeat is active, not stuck; an idle one is announced."""
+    monkeypatch.setenv("MCP_HUDDLE_HOME", str(tmp_path))
+    monkeypatch.setattr(server, "WAKE_STUCK_SECS", 60)
+    monkeypatch.setattr(server, "STUCK_KILL_ENABLED", False)
+    isolated_bus = importlib.reload(bus)
+    monkeypatch.setattr(server, "bus", isolated_bus)
+    monkeypatch.setattr(
+        server.child_processes, "state", lambda room_id, handle: "alive",
+    )
+    room_id = isolated_bus.create_room("Wake", "Claude", 0, "/tmp/project", "session-1")
+    for name in ("Codex", "Claude Haiku"):
+        isolated_bus.invite_agent(room_id, name)
+    fresh_log = tmp_path / "fresh.events.jsonl"
+    fresh_log.write_text("{}\n")
+    meta = isolated_bus.get_room_info(room_id)
+    base = {"last_wake_pid": os.getpid(), "last_wake_at": int(time.time()) - 3600,
+            "last_wake_msg_id": 0}
+    meta["agent_meta"] = {
+        "Codex": {**base, "wake_id": "w1", "log_path": str(fresh_log)},
+        "Claude Haiku": {**base, "wake_id": "w2"},
+    }
+    isolated_bus._write_json(isolated_bus._room_dir(room_id) / "meta.json", meta)
+    isolated_bus.set_status(room_id, "Codex", "busy", 300, "s")
+    isolated_bus.set_status(room_id, "Claude Haiku", "busy", 300, "s",
+                            phase="working", source="agent")
+    assert server._check_stuck_wakes() == []
+    # Heartbeat ages out and no log: now idle -> announced.
+    status_file = isolated_bus._room_dir(room_id) / "status.json"
+    data = json.loads(status_file.read_text())
+    data["Claude Haiku"]["updated_at"] = int(time.time()) - 3600
+    status_file.write_text(json.dumps(data))
+    os.utime(fresh_log, (time.time() - 3600, time.time() - 3600))
+    assert sorted(server._check_stuck_wakes()) == sorted(
+        [f"Codex@{room_id}", f"Claude Haiku@{room_id}"])
+
+
+def test_stuck_watchdog_real_subprocesses_active_vs_hung(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real subprocesses with WAKE_STUCK_SECS=2: an active emitter running >4s
+    must NOT be killed, while a silent hung initial-spawn process IS killed and
+    marked stuck."""
+    monkeypatch.setenv("MCP_HUDDLE_HOME", str(tmp_path))
+    monkeypatch.setenv("MCP_HUDDLE_SAME_BIN_STAGGER_SEC", "0")
+    monkeypatch.setattr(server, "WAKE_STUCK_SECS", 2)
+    monkeypatch.setattr(server, "STUCK_KILL_ENABLED", True)
+    isolated_bus = importlib.reload(bus)
+    monkeypatch.setattr(server, "bus", isolated_bus)
+    monkeypatch.setattr(spawn, "bus", isolated_bus)
+    monkeypatch.setattr(server.room_workspace, "bus", isolated_bus)
+
+    active_script = (
+        "import sys, time\n"
+        "for i in range(10):\n"
+        "    print(f'tick {i}', flush=True)\n"
+        "    time.sleep(0.45)\n"
+    )
+    hung_script = "import time; time.sleep(30)\n"
+    registry = [
+        {"name": "ActiveWorker", "cmd": [sys.executable, "-c", active_script],
+         "enabled": True, "auto": False},
+        {"name": "HungWorker", "cmd": [sys.executable, "-c", hung_script],
+         "enabled": True, "auto": False},
+    ]
+    monkeypatch.setattr(spawn, "_raw_registry", lambda: registry)
+    monkeypatch.setattr(spawn, "load_registry", lambda: registry)
+    monkeypatch.setattr(
+        spawn, "get_enabled_spec",
+        lambda name: next((s for s in registry if s["name"] == name), None),
+    )
+    monkeypatch.setattr(server, "_build_default_brief", lambda *a, **k: "go")
+
+    room_id = server.room_create(
+        "WatchdogLive", "Organizer", 0, cwd=str(tmp_path),
+        auto_spawn={"ActiveWorker": "work", "HungWorker": "hang"},
+    )
+    try:
+        # Run periodic watchdog sweeps for ~4.2s (twice WAKE_STUCK_SECS=2).
+        # HungWorker becomes idle at >=2s and must be killed; ActiveWorker keeps
+        # writing every 0.45s and must finish naturally with exit 0.
+        announced_all = []
+        deadline = time.time() + 4.5
+        while time.time() < deadline:
+            announced_all.extend(server._check_stuck_wakes())
+            time.sleep(0.6)
+
+        assert f"HungWorker@{room_id}" in announced_all
+        assert f"ActiveWorker@{room_id}" not in announced_all
+
+        # Wait briefly for both background reapers to settle.
+        spawn._drain_background_for_tests(timeout=5)
+        details = isolated_bus.get_status_details(room_id)
+        assert details["HungWorker"]["phase"] == "stuck"
+        assert details["ActiveWorker"]["phase"] in ("completed", "unavailable")
+
+        stuck_msgs = [
+            m for m in isolated_bus._load_messages(room_id)
+            if m.get("idempotency_key", "").startswith(f"stuck:{room_id}:")
+        ]
+        assert len(stuck_msgs) == 1
+        assert stuck_msgs[0]["agent"] == "HungWorker"
+        assert "SIGTERM отправлен" in stuck_msgs[0]["body"]
+        # Stuck kill skips duplicate noreply notice for HungWorker.
+        hung_noreply = [
+            m for m in isolated_bus._load_messages(room_id)
+            if m.get("idempotency_key") == f"noreply:{room_id}:HungWorker:init"
+        ]
+        assert hung_noreply == []
+    finally:
+        for agent in ("ActiveWorker", "HungWorker"):
+            gen = (isolated_bus.get_room_info(room_id).get("agent_meta") or {}).get(agent, {}).get("initial_spawn_id")
+            if gen:
+                child_processes.terminate(room_id, gen)
+        spawn._drain_background_for_tests(timeout=2)
+        child_processes._reset_for_tests()
+
+
+def test_detect_rate_limit_text_claude_rate_limit_event() -> None:
+    rejected = json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"},
+    })
+    allowed = json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour"},
+    })
+    assert spawn.detect_rate_limit_text(rejected) == "rate_limit rejected (five_hour)"
+    assert spawn.detect_rate_limit_text(allowed) is None

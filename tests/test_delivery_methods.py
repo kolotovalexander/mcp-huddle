@@ -522,3 +522,21 @@ def test_resume_that_fails_immediately_is_not_reported_started(fake_bin, cfg):
     assert result.ok is False
     assert "exited 1 immediately" in result.detail
     assert "trajectory not found" in result.detail
+
+
+def test_claude_resume_strips_paid_api_env_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-paid-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("CLAUDE_CODE_USE_VERTEX", "1")
+    captured = {}
+    monkeypatch.setattr(methods.shutil, "which", lambda bin_name: f"/usr/bin/{bin_name}")
+    monkeypatch.setattr(
+        methods, "_spawn_detached",
+        lambda argv, **kwargs: captured.update(argv=argv, **kwargs) or (tmp_path / "r.log", None),
+    )
+    cfg = delivery_config.DeliveryConfig({})
+    res = methods.claude_resume(Target(harness="claude", id="s-1", live=False, cwd=str(tmp_path)), ENVELOPE, cfg)
+    assert res.ok is True
+    assert "ANTHROPIC_API_KEY" not in captured["env"]
+    assert "ANTHROPIC_BASE_URL" not in captured["env"]
+    assert "CLAUDE_CODE_USE_VERTEX" not in captured["env"]
