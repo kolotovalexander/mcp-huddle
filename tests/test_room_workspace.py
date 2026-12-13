@@ -266,3 +266,57 @@ def test_idempotent_write_request_reuses_room(repo, registry):
     assert again["reused"] and again["room_id"] == first["room_id"]
     with pytest.raises(ValueError, match="conflict"):
         server.swarm_pilot_create("pilot", "Organizer", "Edit", "team", ["Claude"], **kwargs)
+
+
+def test_write_root_prefixes_allows_worktree_under_prefix_and_rejects_outside(
+        tmp_path, monkeypatch, claude_settings, registry):
+    monkeypatch.delenv(room_workspace.WRITE_ROOTS_ENV, raising=False)
+    prefix = (tmp_path / "prefixes" / "worktrees").resolve()
+    other_prefix = (tmp_path / "prefixes" / "workspaces").resolve()
+    repo_ok = _git_repo(prefix / "repo-a")
+    repo_outside = _git_repo((tmp_path / "outside" / "repo-b").resolve())
+    plain_dir = (prefix / "not-a-repo").resolve()
+    plain_dir.mkdir(parents=True)
+
+    monkeypatch.setenv(
+        room_workspace.WRITE_ROOT_PREFIXES_ENV,
+        f"{prefix}:{other_prefix}",
+    )
+    room = _create(repo_ok, ["Claude"], write_policy="shared_write")
+    assert bus.get_room_info(room)["room_workspace"]["root"] == repo_ok
+
+    for bad in (repo_outside, str(plain_dir), str(prefix)):
+        with pytest.raises(ValueError):
+            _create(bad, ["Claude"], write_policy="shared_write")
+
+    monkeypatch.setenv(room_workspace.WRITE_ROOT_PREFIXES_ENV, "/")
+    with pytest.raises(ValueError, match="too broad"):
+        _create(repo_ok, ["Claude"], write_policy="shared_write")
+
+
+def test_room_create_shared_write_and_read_only_default(
+        tmp_path, monkeypatch, claude_settings, launches):
+    monkeypatch.delenv(room_workspace.WRITE_ROOTS_ENV, raising=False)
+    prefix = (tmp_path / "worktrees").resolve()
+    repo = _git_repo(prefix / "proj")
+    monkeypatch.setenv(room_workspace.WRITE_ROOT_PREFIXES_ENV, str(prefix))
+
+    specs = _specs({**CLAUDE, "pass_env": ["MCP_HUDDLE_TOKEN"]})
+    monkeypatch.setattr(spawn, "_raw_registry", lambda: specs)
+    monkeypatch.setattr(spawn, "load_registry", lambda: specs)
+    monkeypatch.setattr(spawn, "get_enabled_spec",
+                        lambda name: next((s for s in specs if s["name"] == name), None))
+
+    ro_room = server.room_create(
+        "ro", "Organizer", 0, cwd=repo, auto_spawn={"Claude": "read only"},
+    )
+    assert room_workspace.write_policy(bus.get_room_info(ro_room)) == room_workspace.READ_ONLY
+    assert launches[0]["cmd"][1:9] == spawn._CLAUDE_RO_FLAGS
+
+    rw_room = server.room_create(
+        "rw", "Organizer", 0, cwd=repo, auto_spawn={"Claude": "edit file"},
+        write_policy="shared_write",
+    )
+    assert room_workspace.write_policy(bus.get_room_info(rw_room)) == room_workspace.SHARED_WRITE
+    assert launches[1]["cmd"][1:1 + len(spawn._CLAUDE_WRITE_FLAGS)] == spawn._CLAUDE_WRITE_FLAGS
+    assert launches[1]["cwd"] == repo

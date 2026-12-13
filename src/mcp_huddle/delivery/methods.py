@@ -74,7 +74,21 @@ def _detached_grace() -> float:
         return 3.0
 
 
-def _spawn_detached(argv, *, cwd: str = "", label: str) -> tuple[Path, Optional[int]]:
+_CLAUDE_API_OVERRIDE_ENV = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_API_KEY_HELPER",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+def _spawn_detached(
+    argv, *, cwd: str = "", label: str, env: Optional[dict[str, str]] = None,
+) -> tuple[Path, Optional[int]]:
     """Start a detached resume and watch it for a short grace window.
 
     Returns ``(log_path, returncode)``; ``returncode`` is ``None`` while the
@@ -87,11 +101,12 @@ def _spawn_detached(argv, *, cwd: str = "", label: str) -> tuple[Path, Optional[
         proc = subprocess.Popen(
             argv,
             cwd=cwd or None,
+            stdin=subprocess.DEVNULL,
             stdout=fh,
             stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
+            env=env,
         )
     try:
         return log_path, proc.wait(timeout=_detached_grace())
@@ -160,8 +175,10 @@ def claude_resume(target: Target, envelope_text: str, cfg: delivery_config.Deliv
     if not binary:
         return MethodResult(False, "claude.resume", "binary not found")
     argv = _fill(argv_tpl, id=target.id, text=envelope_text, cwd=target.cwd)
+    # Force subscription login by stripping paid-API/override variables from resumed Claude turns.
+    resume_env = {k: v for k, v in os.environ.items() if k not in _CLAUDE_API_OVERRIDE_ENV}
     try:
-        log_path, rc = _spawn_detached(argv, cwd=target.cwd, label="claude-resume")
+        log_path, rc = _spawn_detached(argv, cwd=target.cwd, label="claude-resume", env=resume_env)
     except OSError as exc:
         return MethodResult(False, "claude.resume", f"spawn failed: {exc}")
     return _detached_result("claude.resume", log_path, rc)

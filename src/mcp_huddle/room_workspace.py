@@ -39,6 +39,16 @@ WRITE_POLICIES = frozenset({READ_ONLY, SHARED_WRITE})
 _MEMBER_ID_RE = re.compile(r"mem_[0-9a-f]{12}\Z")
 _GIT_TIMEOUT_SEC = 20
 WRITE_ROOTS_ENV = "MCP_HUDDLE_WRITE_ROOTS"
+WRITE_ROOT_PREFIXES_ENV = "MCP_HUDDLE_WRITE_ROOT_PREFIXES"
+
+
+def _validate_admin_dir_entry(entry: str, env_name: str) -> str:
+    if not os.path.isabs(entry) or str(Path(entry).resolve()) != entry:
+        raise ValueError(f"write rooms are disabled: {env_name} must be canonical and absolute")
+    resolved = Path(entry)
+    if resolved == Path(resolved.anchor) or Path.home().resolve().is_relative_to(resolved):
+        raise ValueError(f"write rooms are disabled: {env_name} is too broad")
+    return entry
 
 
 def admin_write_root() -> str:
@@ -53,18 +63,43 @@ def admin_write_root() -> str:
             f"write rooms are disabled: {WRITE_ROOTS_ENV} must name exactly one "
             "worktree root until callers are authenticated per room"
         )
-    entry = entries[0]
-    if not os.path.isabs(entry) or str(Path(entry).resolve()) != entry:
-        raise ValueError(f"write rooms are disabled: {WRITE_ROOTS_ENV} must be canonical and absolute")
-    resolved = Path(entry)
-    if resolved == Path(resolved.anchor) or Path.home().resolve().is_relative_to(resolved):
-        raise ValueError(f"write rooms are disabled: {WRITE_ROOTS_ENV} is too broad")
-    return entry
+    return _validate_admin_dir_entry(entries[0], WRITE_ROOTS_ENV)
+
+
+def admin_write_prefixes() -> list[str]:
+    """Return validated admin-approved parent directory prefixes for write rooms."""
+    entries = [raw for raw in os.environ.get(WRITE_ROOT_PREFIXES_ENV, "").split(os.pathsep) if raw]
+    if not entries:
+        raise ValueError(
+            f"write rooms are disabled: the server admin has not set {WRITE_ROOT_PREFIXES_ENV}"
+        )
+    return [_validate_admin_dir_entry(entry, WRITE_ROOT_PREFIXES_ENV) for entry in entries]
+
+
+def _require_admin_configured() -> None:
+    if [raw for raw in os.environ.get(WRITE_ROOTS_ENV, "").split(os.pathsep) if raw]:
+        admin_write_root()
+        return
+    if [raw for raw in os.environ.get(WRITE_ROOT_PREFIXES_ENV, "").split(os.pathsep) if raw]:
+        admin_write_prefixes()
+        return
+    admin_write_root()
 
 
 def _require_admin_allowed(path: str) -> None:
-    if path != admin_write_root():
-        raise ValueError(f"write room cwd is not the admin-approved root ({WRITE_ROOTS_ENV})")
+    if [raw for raw in os.environ.get(WRITE_ROOTS_ENV, "").split(os.pathsep) if raw]:
+        if path != admin_write_root():
+            raise ValueError(f"write room cwd is not the admin-approved root ({WRITE_ROOTS_ENV})")
+        return
+    if [raw for raw in os.environ.get(WRITE_ROOT_PREFIXES_ENV, "").split(os.pathsep) if raw]:
+        prefixes = admin_write_prefixes()
+        resolved = Path(path)
+        if not any(resolved.is_relative_to(Path(p)) and path != p for p in prefixes):
+            raise ValueError(
+                f"write room cwd is not under an admin-approved prefix ({WRITE_ROOT_PREFIXES_ENV})"
+            )
+        return
+    admin_write_root()
 
 
 def _git(cwd: str, *args: str) -> str:
@@ -99,7 +134,7 @@ def validate_worktree(cwd: str) -> dict[str, str]:
     """Validate an admin-allowed ``cwd`` that is the top of a local worktree."""
     if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
         raise ValueError("write room cwd must be an absolute path")
-    admin_write_root()  # fail before touching the filesystem when disabled
+    _require_admin_configured()  # fail before touching the filesystem when disabled
     if not spawn._WRITE_ROOT_RE.fullmatch(cwd):
         raise ValueError("write room cwd must be a plain ASCII path")
     path = Path(cwd)

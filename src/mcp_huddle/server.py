@@ -223,9 +223,10 @@ RETENTION_SWEEP_SECS = _env_num("HUDDLE_RETENTION_SWEEP_SECS", 3600, int)
 # not re-spawn it for this many seconds — a fresh spawn would instantly fail
 # again, post nothing, and burn a wake. 0 disables the cooldown gate.
 RATE_LIMIT_COOLDOWN_SECS = _env_num("MCP_HUDDLE_RATE_LIMIT_COOLDOWN_SEC", 900, int)
-# A wake ('busy' lease) held longer than this with no message posted by that
-# agent is presumed hung — the watchdog announces it once so the organizer
-# stops waiting. 0 disables the check. Does not kill the process.
+# A wake ('busy' lease) held longer than this with no sign of life (no room
+# message, no fresh event-log output, no agent status_set heartbeat within
+# WAKE_STUCK_SECS) is presumed hung — the watchdog announces it once so the
+# organizer stops waiting. 0 disables the check.
 WAKE_STUCK_SECS = _env_num("MCP_HUDDLE_WAKE_STUCK_SEC", 1200, int)
 # A 'busy' lease whose last_wake_pid has DIED (a certain fact, unlike a hang)
 # is announced fast instead of waiting out WAKE_STUCK_SECS — but only after
@@ -263,6 +264,7 @@ def room_create(
     session_id: str = "",
     auto_spawn: bool | dict[str, str] = False,
     goal: str = "",
+    write_policy: str = "read_only",
 ) -> str:
     """Create a new discussion room. Returns room_id.
 
@@ -283,6 +285,9 @@ def room_create(
 
     goal: short description of the discussion topic (used in default brief
           for auto_spawn=True; ignored when auto_spawn is a dict).
+    write_policy: "read_only" (default) or "shared_write" (requires cwd to be a
+                  local Git worktree top-level under MCP_HUDDLE_WRITE_ROOTS or
+                  MCP_HUDDLE_WRITE_ROOT_PREFIXES, and supported Claude/Codex profiles).
 
     With Phase 1 changes: each spawned agent's stdout/stderr is captured to
     ~/.mcp-huddle/rooms/<id>/agents/<name>.events.jsonl (Codex --json /
@@ -292,8 +297,35 @@ def room_create(
         raise ValueError("room_create requires a non-empty room name")
     if not isinstance(owner, str) or not owner.strip():
         raise ValueError("room_create requires a non-empty owner")
+    if write_policy not in room_workspace.WRITE_POLICIES:
+        raise ValueError(f"write_policy must be one of {sorted(room_workspace.WRITE_POLICIES)}")
+
+    checked: dict[str, str] | None = None
+    if write_policy == room_workspace.SHARED_WRITE:
+        if isinstance(auto_spawn, dict):
+            requested_names = [n for n in auto_spawn if n != owner]
+            profiles = {spec.get("name"): spec for spec in spawn._raw_registry()}
+            checked = room_workspace.check_request(
+                cwd, "shared_only", requested_names,
+                {n: profiles.get(n) for n in requested_names},
+            )
+        elif auto_spawn is True:
+            profiles = {spec.get("name"): spec for spec in spawn._raw_registry()}
+            requested_names = [
+                spec["name"] for spec in spawn.load_registry()
+                if spec.get("enabled") and spec.get("auto", True) is not False
+                and spec["name"] != owner
+            ]
+            checked = room_workspace.check_request(
+                cwd, "shared_only", requested_names,
+                {n: profiles.get(n) for n in requested_names},
+            )
+        else:
+            checked = room_workspace.validate_worktree(cwd)
 
     room_id = bus.create_room(name, owner, owner_pid, cwd, session_id)
+    if checked is not None:
+        room_workspace.install(room_id, checked["root"], "shared_only", {})
 
     if auto_spawn and cwd:
         _spawn_agents(room_id, name, goal or name, cwd, owner, auto_spawn)
@@ -5136,6 +5168,8 @@ def _spawn_agents(
       * Adds each spawned agent to participants.
     """
     default_brief = _build_default_brief(room_id, name, goal, cwd)
+    meta = bus.get_room_info(room_id)
+    is_write_room = room_workspace.write_policy(meta) == room_workspace.SHARED_WRITE
 
     log_dir = bus._room_dir(room_id) / "agents"
 
@@ -5150,7 +5184,10 @@ def _spawn_agents(
     # a shared brief with no concrete "you are X" let a model post under
     # another participant's name).
     per_agent_default_briefs = {
-        spec["name"]: _build_default_brief(room_id, name, goal, cwd, agent_name=spec["name"])
+        spec["name"]: (
+            _build_default_brief(room_id, name, goal, cwd, agent_name=spec["name"])
+            + (room_workspace.brief_note(meta, spec["name"]) if is_write_room else "")
+        )
         for spec in spawn.load_registry()
         if (spec.get("enabled") and spec.get("auto", True) is not False
             and spec["name"] not in skip_owner)
@@ -5189,11 +5226,17 @@ def _spawn_agents(
         delays = spawn.compute_stagger_delays(enabled_specs)
         for spec in enabled_specs:
             initial_spawn_id = initial_generations[spec["name"]]
+            launch_spec, launch_cwd = (
+                room_workspace.launch(meta, spec["name"], spec)
+                if is_write_room else (spec, cwd)
+            )
             agent_brief = _wrap_user_brief(room_id, spec["name"], briefs_arg[spec["name"]])
+            if is_write_room:
+                agent_brief += room_workspace.brief_note(meta, spec["name"])
             delay = delays.get(spec["name"], 0.0)
             bus.invite_agent(room_id, spec["name"])
             placeholder = spawn._placeholder_agent_meta(
-                spec, agent_brief, log_dir,
+                launch_spec, agent_brief, log_dir,
             )
             if not _reserve_initial_spawn(
                 room_id, spec["name"], initial_spawn_id, placeholder,
@@ -5206,7 +5249,7 @@ def _spawn_agents(
                 agent_meta[spec["name"]]["initial_spawn_id"] = initial_spawn_id
                 _set_agent_phase(room_id, spec["name"], "queued")
                 spawn._schedule_delayed_spawn(
-                    delay, spec, agent_brief, cwd, log_dir,
+                    delay, launch_spec, agent_brief, launch_cwd, log_dir,
                     on_exit=_make_initial_spawn_callback(
                         room_id, spec["name"], initial_spawn_id),
                     on_spawn_fail=(lambda generation: lambda n, exc:
@@ -5221,21 +5264,21 @@ def _spawn_agents(
                     process_handle=initial_spawn_id,
                     on_log_open_identity=_claude_receipt_log_open(
                         room_id, spec["name"], initial_spawn_id,
-                        "initial_spawn_id", spec,
+                        "initial_spawn_id", launch_spec,
                     ),
                 )
                 continue
             try:
                 _set_agent_phase(room_id, spec["name"], "starting")
                 pid, log_path, last_msg = spawn.spawn_agent(
-                    spec, agent_brief, cwd, log_dir,
+                    launch_spec, agent_brief, launch_cwd, log_dir,
                     on_exit=_make_initial_spawn_callback(
                         room_id, spec["name"], initial_spawn_id),
                     owner_room_id=room_id,
                     process_handle=initial_spawn_id,
                     on_log_open_identity=_claude_receipt_log_open(
                         room_id, spec["name"], initial_spawn_id,
-                        "initial_spawn_id", spec,
+                        "initial_spawn_id", launch_spec,
                     ),
                 )
                 pids.append(pid)
@@ -5249,7 +5292,7 @@ def _spawn_agents(
                     "initial_spawn_id": initial_spawn_id,
                 }
             except (FileNotFoundError, PermissionError) as exc:
-                spawn.log_spawn_failure(spec, agent_brief, cwd, log_dir, exc)
+                spawn.log_spawn_failure(launch_spec, agent_brief, launch_cwd, log_dir, exc)
                 _handle_initial_spawn_failure(
                     room_id, spec["name"], initial_spawn_id, exc,
                 )
@@ -5258,7 +5301,7 @@ def _spawn_agents(
                     room_id, spec["name"], initial_spawn_id, exc,
                 )
             except OSError as exc:
-                spawn.log_spawn_failure(spec, agent_brief, cwd, log_dir, exc)
+                spawn.log_spawn_failure(launch_spec, agent_brief, launch_cwd, log_dir, exc)
                 _handle_initial_spawn_failure(
                     room_id, spec["name"], initial_spawn_id, exc,
                 )
@@ -5296,7 +5339,15 @@ def _spawn_agents(
             prepare_spawn=_prepare_initial_spawn,
             on_log_open_identity_factory=lambda n: _claude_receipt_log_open(
                 room_id, n, initial_generations[n], "initial_spawn_id",
-                spawn.get_enabled_spec(n) or {},
+                (
+                    room_workspace.launch(meta, n, spawn.get_enabled_spec(n) or {})[0]
+                    if (is_write_room and spawn.get_enabled_spec(n))
+                    else (spawn.get_enabled_spec(n) or {})
+                ),
+            ),
+            launch_transform=(
+                (lambda s, _c: room_workspace.launch(meta, s["name"], s))
+                if is_write_room else None
             ),
         )
         for agent_name, info in agent_meta.items():
@@ -5583,7 +5634,9 @@ def _publish_wake_started(
 
 
 def _owned_process_state(room_id: str, info: dict) -> child_processes.ProcessState:
-    handle = info.get("wake_id")
+    handle = info.get("wake_id") or (
+        info.get("initial_spawn_id") if info.get("initial_spawn_active") else None
+    )
     if handle:
         return child_processes.state(room_id, handle)
     return child_processes.state_for_pid(room_id, info.get("last_wake_pid"))
@@ -5912,22 +5965,34 @@ def _on_initial_spawn_exit(
     except Exception as exc:
         _log(f"[huddle] Claude model receipt failed (init) "
               f"({agent_name}@{room_id}): {exc}", flush=True)
+    meta_snapshot = None
+    try:
+        meta_snapshot = bus.get_room_info(room_id)
+    except Exception:
+        pass
+    info_snapshot = ((meta_snapshot or {}).get("agent_meta") or {}).get(agent_name) or {}
+    already_announced = (
+        info_snapshot.get("stuck_announced_wake_id") == initial_spawn_id
+        or info_snapshot.get("stuck_killed_wake_id") == initial_spawn_id
+    )
     rc = -999 if returncode is None else int(returncode)
     rate_limit_announced = False
-    if rc != 0:
+    if not already_announced and rc != 0:
         try:
             rate_limit_announced = _handle_rate_limit_on_exit(room_id, agent_name)
         except Exception as exc:
             _log(f"[huddle] rate-limit check error (init) "
                   f"({agent_name}@{room_id}): {exc}", flush=True)
     posted_result = _agent_result_posted_after(room_id, agent_name, 0)
-    if rate_limit_announced:
+    if already_announced:
+        _set_agent_phase(room_id, agent_name, "stuck")
+    elif rate_limit_announced:
         _set_agent_phase(room_id, agent_name, "rate_limited")
     elif posted_result:
         _set_agent_phase(room_id, agent_name, "completed")
     else:
         _set_agent_phase(room_id, agent_name, "unavailable")
-    if not rate_limit_announced:
+    if not already_announced and not rate_limit_announced:
         log_path = None
         try:
             meta = bus.get_room_info(room_id)
@@ -6208,8 +6273,11 @@ def _wake_agents_for_request(
                     _merge_agent_meta(room_id, agent_name, {"thread_id": thread_id})
                 if not _owned_codex_log_has_completed_turn(room_id, agent_name):
                     continue
+                wake_body = body
+                if not fresh.get("swarm_pilot") and room_workspace.write_policy(fresh) == room_workspace.SHARED_WRITE:
+                    wake_body = body + room_workspace.brief_note(fresh, agent_name)
                 prompt = _build_codex_wakeup_prompt(
-                    room_id, sender, body, to, msg_id, last_seen)
+                    room_id, sender, wake_body, to, msg_id, last_seen)
                 if not _claim_wake(room_id, agent_name, msg_id, wake_id):
                     continue
                 _set_agent_phase(room_id, agent_name, "starting", task_id=msg_id)
@@ -6278,8 +6346,11 @@ def _wake_agents_for_request(
 
             # Registry agents without UUID resume — fresh spawn each turn.
             transcript = bus.read_messages(room_id, since_id=0, limit=50)
+            wake_body = body
+            if not fresh.get("swarm_pilot") and room_workspace.write_policy(fresh) == room_workspace.SHARED_WRITE:
+                wake_body = body + room_workspace.brief_note(fresh, agent_name)
             prompt = _build_registry_agent_wakeup_prompt(
-                room_id, agent_name, sender, body, to, msg_id, last_seen,
+                room_id, agent_name, sender, wake_body, to, msg_id, last_seen,
                 transcript)
             if not _claim_wake(room_id, agent_name, msg_id, wake_id):
                 continue
@@ -6457,16 +6528,23 @@ def _terminate_stuck_wake(
 def _mark_wake_generation(
     room_id: str, agent_name: str, wake_id: str, fields: dict,
 ) -> bool:
-    """CAS fields onto an exact still-active wake generation."""
+    """CAS fields onto an exact still-active wake or initial-spawn generation."""
     marked = False
 
     def _update(meta: dict) -> dict:
         nonlocal marked
         info = (meta.get("agent_meta") or {}).get(agent_name)
-        claim_id = info.get("wake_claim_id") if isinstance(info, dict) else None
-        if (not isinstance(info, dict)
-                or info.get("wake_id") != wake_id
-                or claim_id not in (None, wake_id)):
+        if not isinstance(info, dict):
+            return meta
+        claim_id = info.get("wake_claim_id")
+        matches_wake = info.get("wake_id") == wake_id and claim_id in (None, wake_id)
+        matches_initial = (
+            not info.get("wake_id")
+            and claim_id is None
+            and bool(info.get("initial_spawn_active"))
+            and info.get("initial_spawn_id") == wake_id
+        )
+        if not (matches_wake or matches_initial):
             return meta
         info.update(fields)
         marked = True
@@ -6476,22 +6554,46 @@ def _mark_wake_generation(
     return marked
 
 
+def _wake_recent_activity(
+    info: dict, status_info: Optional[dict], room_id: str, agent_name: str, now: int,
+) -> int:
+    """Latest sign of life for a wake: the agent's event-log mtime or its own
+    status_set heartbeat (source="agent"). Returns 0 when there is none.
+    Server-written status records are NOT a heartbeat."""
+    latest = 0
+    log_path = info.get("log_path")
+    if not (isinstance(log_path, str) and log_path):
+        try:
+            log_path = str(bus._agent_paths(room_id, agent_name, create=False)[0])
+        except (OSError, ValueError):
+            log_path = ""
+    if isinstance(log_path, str) and log_path:
+        try:
+            latest = max(latest, int(os.stat(log_path).st_mtime))
+        except OSError:
+            pass
+    if isinstance(status_info, dict) and status_info.get("source") == "agent":
+        try:
+            latest = max(latest, int(status_info.get("updated_at", 0) or 0))
+        except (TypeError, ValueError):
+            pass
+    return min(latest, now)
+
+
 def _check_stuck_wakes() -> list[str]:
-    """Watchdog sweep: announce (once per wake) a 'busy' lease held longer
-    than WAKE_STUCK_SECS with no message posted by that agent since the wake
-    started — a live-but-silent (or hung) agent process. This is the third
-    silent-exit path: unlike _on_wake_exit / _handle_rate_limit_on_exit
-    (which fire when the process exits), a genuinely hung process never
-    exits, so nothing else in this file will ever tell the organizer to stop
-    waiting on it.
+    """Watchdog sweep: announce (once per wake/initial-spawn) a 'busy' lease
+    held longer than WAKE_STUCK_SECS with no sign of life within WAKE_STUCK_SECS
+    (no room message since wake, no fresh event-log output, no agent status_set
+    heartbeat) — a live-but-idle (or hung) agent process. Long active tasks that
+    continue writing streaming events or status_set heartbeats are spared.
 
     When STUCK_KILL_ENABLED (default on), it first asks the exact owned Popen
     to terminate and then accurately reports whether SIGTERM was sent. Sending
     a signal is not proof of exit: the operational lease stays busy until the
     exact child is observed exited by its normal reaper
-    on_exit → _on_wake_exit, which checks stuck_killed_wake_id and skips its
-    own noreply/rate-limit announcement (this notice already explained the
-    silence). Set MCP_HUDDLE_STUCK_KILL=0 to fall back to announce-only.
+    on_exit -> _on_wake_exit / _on_initial_spawn_exit, which checks
+    stuck_killed_wake_id and skips its own noreply/rate-limit announcement.
+    Set MCP_HUDDLE_STUCK_KILL=0 to fall back to announce-only.
     """
     if WAKE_STUCK_SECS <= 0:
         return []
@@ -6504,25 +6606,41 @@ def _check_stuck_wakes() -> list[str]:
         agent_meta = meta.get("agent_meta", {})
         if not agent_meta:
             continue
-        statuses = bus.get_status(room_id)
+        status_details = bus.get_status_details(room_id)
+        statuses = {a: d.get("status") for a, d in status_details.items()}
         for agent_name, info in agent_meta.items():
             if not _wake_in_progress(info, statuses.get(agent_name), room_id):
                 continue
             last_wake_at = int(info.get("last_wake_at", 0) or 0)
             if not last_wake_at or now - last_wake_at < WAKE_STUCK_SECS:
                 continue
-            wake_id = info.get("wake_id")
-            if not wake_id or info.get("stuck_announced_wake_id") == wake_id:
-                continue  # already announced for this exact wake
-            msg_id = int(info.get("last_wake_msg_id", 0) or 0)
-            if msg_id and _agent_posted_after(room_id, agent_name, msg_id):
-                continue  # it has been talking — a slow lease release, not a hang
+            gen_id = info.get("wake_id") or (
+                info.get("initial_spawn_id") if info.get("initial_spawn_active") else None
+            )
+            if not gen_id or info.get("stuck_announced_wake_id") == gen_id:
+                continue  # already announced for this exact generation
+            if info.get("wake_id"):
+                msg_id = int(info.get("last_wake_msg_id", 0) or 0)
+                if msg_id and _agent_posted_after(room_id, agent_name, msg_id):
+                    continue  # it has been talking — a slow lease release, not a hang
+            elif _agent_posted_after(room_id, agent_name, 0):
+                continue
+            # Long but ACTIVE work must not be killed: fresh output in the
+            # agent's own event log, or an agent-reported status_set heartbeat,
+            # strictly within the last WAKE_STUCK_SECS means the process is not idle.
+            recent_activity = _wake_recent_activity(
+                info, status_details.get(agent_name), room_id, agent_name, now,
+            )
+            if recent_activity > now - WAKE_STUCK_SECS:
+                continue
             pid = info.get("last_wake_pid")
             pid_available = (
                 isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
             )
             process_state = _owned_process_state(room_id, info)
             alive = process_state == "alive"
+            idle_since = max(last_wake_at, recent_activity)
+            idle_mins = max(1, (now - idle_since) // 60)
             mins = max(1, (now - last_wake_at) // 60)
             try:
                 # The list_rooms snapshot may already be obsolete: the old
@@ -6530,8 +6648,8 @@ def _check_stuck_wakes() -> list[str]:
                 # Mark only the exact still-active generation. Warning alone
                 # is not a terminal transition; exact exit/reaper owns the
                 # eventual phase=stuck + operational release.
-                if not _mark_wake_generation(room_id, agent_name, wake_id, {
-                    "stuck_announced_wake_id": wake_id,
+                if not _mark_wake_generation(room_id, agent_name, gen_id, {
+                    "stuck_announced_wake_id": gen_id,
                 }):
                     continue
                 kill_sent = (
@@ -6539,19 +6657,19 @@ def _check_stuck_wakes() -> list[str]:
                     and alive
                     and pid_available
                     and _terminate_stuck_wake(
-                        wake_id, pid, agent_name, room_id,
+                        gen_id, pid, agent_name, room_id,
                     )
                 )
                 if kill_sent:
-                    _mark_wake_generation(room_id, agent_name, wake_id, {
-                        "stuck_killed_wake_id": wake_id,
+                    _mark_wake_generation(room_id, agent_name, gen_id, {
+                        "stuck_killed_wake_id": gen_id,
                     })
-                    body = (f"⏳ {agent_name} не отвечает уже ~{mins} мин "
-                            f"(процесс {pid}) — возможно завис; "
+                    body = (f"⏳ {agent_name} не отвечает (бездействует ~{idle_mins} мин, "
+                            f"всего ~{mins} мин, процесс {pid}) — возможно завис; "
                             f"SIGTERM отправлен, ожидается завершение.")
                 elif not pid_available:
-                    body = (f"⏳ {agent_name} не отвечает уже ~{mins} мин "
-                            "(PID ещё не опубликован; запуск остаётся "
+                    body = (f"⏳ {agent_name} не отвечает (бездействует ~{idle_mins} мин, "
+                            f"всего ~{mins} мин; PID ещё не опубликован; запуск остаётся "
                             "зарезервированным) — возможно завис; "
                             "не ждите ответа.")
                 else:
@@ -6560,13 +6678,13 @@ def _check_stuck_wakes() -> list[str]:
                         "exited": "завершён",
                         "unknown": "не принадлежит текущему серверу",
                     }[process_state]
-                    body = (f"⏳ {agent_name} не отвечает уже ~{mins} мин "
-                            f"(процесс {pid}: {state_label}) — "
+                    body = (f"⏳ {agent_name} не отвечает (бездействует ~{idle_mins} мин, "
+                            f"всего ~{mins} мин, процесс {pid}: {state_label}) — "
                             f"возможно завис; не ждите ответа.")
                 _post_message_checked(
                     room_id, agent_name, body,
                     kind="comment",
-                    idempotency_key=f"stuck:{room_id}:{agent_name}:{wake_id}",
+                    idempotency_key=f"stuck:{room_id}:{agent_name}:{gen_id}",
                 )
                 announced.append(f"{agent_name}@{room_id}")
             except Exception as exc:
