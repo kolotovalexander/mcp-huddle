@@ -4810,3 +4810,16 @@ def test_stuck_watchdog_real_subprocesses_active_vs_hung(
                 child_processes.terminate(room_id, gen)
         spawn._drain_background_for_tests(timeout=2)
         child_processes._reset_for_tests()
+
+
+def test_detect_rate_limit_text_claude_rate_limit_event() -> None:
+    rejected = json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"},
+    })
+    allowed = json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour"},
+    })
+    assert spawn.detect_rate_limit_text(rejected) == "rate_limit rejected (five_hour)"
+    assert spawn.detect_rate_limit_text(allowed) is None

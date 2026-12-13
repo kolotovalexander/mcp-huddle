@@ -3206,6 +3206,12 @@ def detect_rate_limit_text(text: str) -> str | None:
                 err = obj.get("error")
                 candidate = (err.get("message", "") if isinstance(err, dict)
                              else err or "")
+            elif etype == "rate_limit_event":
+                info = obj.get("rate_limit_info")
+                if isinstance(info, dict) and info.get("status") == "rejected":
+                    rl_type = info.get("rateLimitType") or "rate_limit"
+                    reason = f"rate_limit rejected ({rl_type})"
+                continue
             else:
                 continue
             if not isinstance(candidate, str):
