@@ -37,6 +37,7 @@ from . import child_processes
 from .claude_model_receipt import parse_claude_model_receipt
 from . import room_workspace
 from . import delivery
+from .delivery import resume_watch as delivery_resume_watch
 from .delivery.caller import Caller as DeliveryCaller
 from . import spawn
 from . import swarm_pilot
@@ -3884,6 +3885,10 @@ def message_send(to: str, text: str, ctx: Context, mode: str = "auto", from_name
     optional `suggested_tool`. `delivered`
     for a resume/spool method means the attempt started/was queued, not that
     it was read. See docs/delivery.md.
+
+    A detached resume has no hard timeout; it is killed only when it shows no
+    output/transcript activity for MCP_HUDDLE_WAKE_STUCK_SEC. Pass `room_id`
+    to get a notice in that room if that happens.
     """
     caller = None
     if _request_member_secret(ctx):
@@ -3910,6 +3915,7 @@ def message_send(to: str, text: str, ctx: Context, mode: str = "auto", from_name
         idempotency_key=idempotency_key, caller=caller,
         native_routes=native_routes, sender_harness=sender_harness,
         native_unavailable_reason=native_unavailable_reason,
+        notice_room_id=room_id,
     )
 
 
@@ -4007,6 +4013,13 @@ async def _background_watchdog():
                 _log(f"[watchdog] Stuck-wake notices: {stuck}", flush=True)
         except Exception as e:
             _log(f"[watchdog] stuck-wake check error: {e}", flush=True)
+
+        try:
+            resumes = _check_stuck_resumes()
+            if resumes:
+                _log(f"[watchdog] Stuck-resume notices: {resumes}", flush=True)
+        except Exception as e:
+            _log(f"[watchdog] stuck-resume check error: {e}", flush=True)
 
         try:
             retried = _swarm_retry_failed_relays()
@@ -6690,6 +6703,39 @@ def _check_stuck_wakes() -> list[str]:
             except Exception as exc:
                 _log(f"[huddle] stuck-wake notice post failed "
                       f"({agent_name}@{room_id}): {exc}", flush=True)
+    return announced
+
+
+def _check_stuck_resumes() -> list[str]:
+    """Watchdog sweep for detached ``message_send`` resumes (``*.resume``).
+
+    Same rule as _check_stuck_wakes: a resume is signalled only after
+    WAKE_STUCK_SECS with no output in its log and no transcript activity; a
+    long active one is spared. A room notice is posted when the sender passed
+    a room_id; otherwise the kill is only logged (and noted in the resume log).
+    """
+    if WAKE_STUCK_SECS <= 0:
+        return []
+    announced: list[str] = []
+    for r in delivery_resume_watch.check_idle(WAKE_STUCK_SECS, STUCK_KILL_ENABLED):
+        mins = max(1, r["idle_secs"] // 60)
+        body = (f"⏳ {r['method']} (процесс {r['pid']}) бездействует ~{mins} мин "
+                f"без вывода — возможно завис; "
+                + ("SIGTERM отправлен." if r["killed"] else "не завершён.")
+                + f" Лог: {r['log_path']}")
+        _log(f"[huddle] stuck resume {r['method']} pid={r['pid']} "
+              f"idle={r['idle_secs']}s killed={r['killed']} log={r['log_path']}",
+              flush=True)
+        if r["room_id"]:
+            try:
+                _post_message_checked(
+                    r["room_id"], "System", body, kind="system",
+                    idempotency_key=f"resume-stuck:{r['room_id']}:{r['handle']}",
+                )
+            except Exception as exc:
+                _log(f"[huddle] stuck-resume notice post failed "
+                      f"({r['room_id']}): {exc}", flush=True)
+        announced.append(f"{r['method']}@{r['pid']}")
     return announced
 
 
