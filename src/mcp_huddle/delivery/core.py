@@ -20,6 +20,7 @@ from . import idempotency
 from . import methods
 from . import native_route
 from . import ownership
+from . import resume_watch
 from . import targets as targets_mod
 
 # "native"/"resume" tokens in a harness's configured order map to one
@@ -126,7 +127,8 @@ def message_send(to: str, text: str, mode: str = "auto", from_name: str = "",
                   reply_to: str = "", idempotency_key: str = "",
                   caller: "caller_mod.Caller | None" = None,
                   native_routes=None, sender_harness: str = "",
-                  native_unavailable_reason: str = "") -> str:
+                  native_unavailable_reason: str = "",
+                  notice_room_id: str = "") -> str:
     """Send `text` to `to`, trying delivery methods per the configured order
     (or a single forced method). Returns a JSON string:
     ``{msg_id, delivered, method, attempts, note}``.
@@ -142,6 +144,11 @@ def message_send(to: str, text: str, mode: str = "auto", from_name: str = "",
     in-flight call's msg_id>}`` instead of the usual result shape -- there is
     no result yet to hand back. A repeat after the first call finished
     returns that finished call's result JSON verbatim.
+
+    ``notice_room_id``: optional Huddle room that gets a notice if a detached
+    ``*.resume`` started here is later killed by the idle watchdog (no
+    output/transcript activity for ``MCP_HUDDLE_WAKE_STUCK_SEC``). Without
+    it the kill is only logged. There is no other timeout on a resume.
 
     ``caller``: policy input built by the server.py tool wrapper (see
     ``delivery/caller.py`` and docs/delivery.md) describing whether this
@@ -305,7 +312,11 @@ def message_send(to: str, text: str, mode: str = "auto", from_name: str = "",
             from_name=from_name, method=method_id, msg_id=msg_id, hops=hops,
             reply_to=reply_to, text=text,
         )
-        result = _run_method(method_id, target, env_text, cfg, msg_id)
+        room_token = resume_watch.notice_room.set(notice_room_id or "")
+        try:
+            result = _run_method(method_id, target, env_text, cfg, msg_id)
+        finally:
+            resume_watch.notice_room.reset(room_token)
         _log_attempt(msg_id, to, target.harness, method_id, result.ok, result.detail, text)
         attempts.append({"method": method_id, "ok": result.ok, "detail": result.detail})
         if method_id.endswith(".native") and not result.ok and result.ambiguous:

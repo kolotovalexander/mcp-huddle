@@ -149,6 +149,19 @@ argv list — never `shell=True`.
 | `opencode.native` | Only if `opencode.server_url` is configured. Best-effort `GET {server_url}/session/status` (ignored on failure — see [upstream bug #46842](https://github.com/sst/opencode/issues/46842), a busy session can silently drop the turn), then `POST {server_url}/session/{id}/prompt_async` with `{"parts":[{"type":"text","text":<envelope>}]}` via `urllib`. A timeout, an HTTP error response (401/403/409/429/500/503/...), a dropped/reset connection, or any non-2xx status that doesn't come back as a definite HTTP error response, is **ambiguous** and blocks the paired `opencode.resume`. The only exception is a bare "connection refused" (`ECONNREFUSED`) — nothing is listening on `server_url` at all, which is proof there's no live server to collide with — that is not ambiguous and lets `auto` fall through to `opencode.resume`. |
 | `opencode.resume` | Detached: `opencode run --session <id> <envelope>`. |
 | `agy.resume` | Detached: `agy --conversation <id> -p <envelope>`. |
+
+**Detached resumes have no hard timeout, only an idle watchdog.** Every
+`*.resume` child that outlives the 3 s grace window is registered (exact
+`Popen`, `delivery/resume_watch.py`) and swept by the server watchdog with the
+same rule as stuck wakes: it is sent SIGTERM only after `MCP_HUDDLE_WAKE_STUCK_SEC`
+(default 1200 s) with no sign of life — no new output in its per-resume log
+(`delivery/logs/<label>-<ms>.log`) and, for Claude/Codex, no growth of the
+session's own transcript (`claude -p` prints nothing until the turn ends).
+A long but active resume is never killed. `MCP_HUDDLE_STUCK_KILL=0` makes it
+announce-only. If the `message_send` call carried a `room_id`, a `System` notice
+is posted there when a resume is killed; otherwise the kill is only logged
+(server log + a line appended to the resume log). Hermes/OpenCode/agy have no
+known transcript location, so for them only log output counts as activity.
 | `spool` | Always available, last resort for every harness. Atomically writes the envelope to `$MCP_HUDDLE_HOME/delivery/spool/<harness>/<target_id>/<msg_id>.md` for a harness-side hook to pick up later. |
 
 A "detached" spawn uses `Popen(..., start_new_session=True)` with stdout/stderr

@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as delivery_config
+from . import resume_watch
+from . import targets as targets_mod
 from .targets import Target
 
 # The Claude cross-session messaging socket rejects (or hangs on) payloads
@@ -88,6 +90,7 @@ _CLAUDE_API_OVERRIDE_ENV = (
 
 def _spawn_detached(
     argv, *, cwd: str = "", label: str, env: Optional[dict[str, str]] = None,
+    session_globs: tuple = (),
 ) -> tuple[Path, Optional[int]]:
     """Start a detached resume and watch it for a short grace window.
 
@@ -112,9 +115,12 @@ def _spawn_detached(
         return log_path, proc.wait(timeout=_detached_grace())
     except subprocess.TimeoutExpired:
         pass
-    # Still running: reap it from a daemon thread so it never becomes a
-    # zombie, without making the caller wait for the whole turn.
-    threading.Thread(target=proc.wait, daemon=True).start()
+    # Still running: hand it to the idle watchdog, whose reaper thread also
+    # prevents a zombie without making the caller wait for the whole turn.
+    # There is no hard timeout: only a resume with no output/transcript
+    # activity for MCP_HUDDLE_WAKE_STUCK_SEC is killed (see resume_watch).
+    resume_watch.track(proc, method=label, log_path=log_path,
+                       session_globs=session_globs)
     return log_path, None
 
 
@@ -178,7 +184,12 @@ def claude_resume(target: Target, envelope_text: str, cfg: delivery_config.Deliv
     # Force subscription login by stripping paid-API/override variables from resumed Claude turns.
     resume_env = {k: v for k, v in os.environ.items() if k not in _CLAUDE_API_OVERRIDE_ENV}
     try:
-        log_path, rc = _spawn_detached(argv, cwd=target.cwd, label="claude-resume", env=resume_env)
+        log_path, rc = _spawn_detached(
+            argv, cwd=target.cwd, label="claude-resume", env=resume_env,
+            session_globs=(
+                (targets_mod._claude_sessions_dir().parent / "projects", f"*/{target.id}.jsonl"),
+            ),
+        )
     except OSError as exc:
         return MethodResult(False, "claude.resume", f"spawn failed: {exc}")
     return _detached_result("claude.resume", log_path, rc)
@@ -219,7 +230,12 @@ def codex_resume(target: Target, envelope_text: str, cfg: delivery_config.Delive
         return MethodResult(False, "codex.resume", "binary not found")
     argv = _fill(argv_tpl, id=target.id, text=envelope_text)
     try:
-        log_path, rc = _spawn_detached(argv, label="codex-resume")
+        log_path, rc = _spawn_detached(
+            argv, label="codex-resume",
+            session_globs=(
+                (targets_mod._codex_home() / "sessions", f"*/*/*/rollout-*{target.id}.jsonl*"),
+            ),
+        )
     except OSError as exc:
         return MethodResult(False, "codex.resume", f"spawn failed: {exc}")
     return _detached_result("codex.resume", log_path, rc)
